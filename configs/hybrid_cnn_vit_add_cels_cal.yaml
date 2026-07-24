@@ -1,0 +1,31 @@
+MODEL:
+  NAME: hybrid_cnn_vit
+  # cnn.out_dim (4096, from POOLING.NAME=maxavg, the project default) + vit.num_features
+  # (768, ViT-Base CLS token) = 4864. The two branches are CONCATENATED, not
+  # projected+added, so FEATURE_DIM must equal exactly this sum (HybridCNNViT
+  # asserts it at build time).
+  FEATURE_DIM: 4864
+  PIXEL_MEAN: [0.485, 0.456, 0.406]
+  PIXEL_STD: [0.229, 0.224, 0.225]
+  VIT:
+    PRETRAINED_MODEL: vit_base_patch16_224.augreg_in21k_ft_in1k
+    PRETRAINED: True
+DATA:
+  HEIGHT: 384
+  WIDTH: 192
+  TRAIN_BATCH: 64
+  NUM_INSTANCES: 8
+  TEST_BATCH: 128
+  NUM_WORKERS: 4
+TRAIN:
+  AMP: True
+  MAX_EPOCH: 60
+  # START_EPOCH_ADV/CC, LR, BACKBONE_LR, LR_SCHEDULER.STEPSIZE intentionally NOT
+  # overridden here -- they inherit the same defaults as the original res50_cels_cal.yaml
+  # baseline (configs/default_img.py): START_EPOCH_ADV/CC=25, LR=3.5e-4, STEPSIZE=[20,40],
+  # BACKBONE_LR=0 (-> single optimizer group, no per-branch LR split). Only the backbone
+  # architecture differs from the baseline; the training recipe is identical.
+LOSS:
+  CLA_LOSS: crossentropylabelsmooth
+  CAL: cal
+TAG: hybrid-cnn-vit-concat-cels-cal

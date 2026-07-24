@@ -1,0 +1,9 @@
+MODEL:
+  NAME: resnet50
+DATA:
+  TRAIN_BATCH: 16
+  NUM_WORKERS: 0
+LOSS:
+  CLA_LOSS: crossentropylabelsmooth
+  CAL: cal
+TAG: res50-cels-cal

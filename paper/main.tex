@@ -1,0 +1,510 @@
+\documentclass[10pt,a4paper]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{subcaption}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta, positioning, fit}
+\usepackage{placeins}
+\usepackage[colorlinks=true, citecolor=blue, linkcolor=blue]{hyperref}
+\usepackage{xcolor}
+
+% same categorical palette used by fig1_loss_curves.png / fig2_retrieval_curves.png
+\definecolor{pblue}{HTML}{2A78D6}
+\definecolor{porange}{HTML}{EB6834}
+\definecolor{paqua}{HTML}{1BAF7A}
+
+\graphicspath{{figures/}}
+
+\newcommand{\TODO}[1]{\textcolor{red}{[TODO: #1]}}
+
+\title{Combining CNN and Transformer Encoders in a Clothes-based\\
+Adversarial Loss Backbone}
+
+\author{Tran Nguyen Minh Hai$^{1*}$, Nguyen Minh Bao$^{1}$\\[6pt]
+\small $^{}$FPT University, Ho Chi Minh City, Vietnam.\\[6pt]
+\small Corresponding author(s). E-mail(s): trannguyenminhhai265@gmail.com;
+baonguyenminh17@gmail.com}
+\date{}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\noindent
+Gu et al.'s Clothes-based Adversarial Loss (CAL) trains a person
+re-identification backbone toward clothes-invariance with a plain ResNet-50
+encoder. We ask whether concatenating a Vision Transformer branch onto that
+encoder, under an otherwise identical CAL recipe, changes clothes-changing
+retrieval on PRCC. One full training run shows no improvement: same-clothes
+retrieval ties (100.0 top-1 both), and clothes-changing retrieval is
+marginally lower for the transformer-augmented backbone (55.1 vs.\ 55.2
+top-1, 55.1 vs.\ 55.8 mAP) despite substantially more parameters.
+Separately, the training log shows clothes-changing accuracy rising sharply
+exactly when the adversarial term switches on, while same-clothes accuracy
+-- already saturated -- does not move, consistent with the adversarial loss
+driving clothes-invariance rather than general convergence. We also report
+an independent, from-scratch reproduction of the plain ResNet-50 CAL
+baseline on the original authors' own codebase: it reaches only 46.4 top-1
+/ 46.6 mAP, well below both the published number and our own run, showing
+these clothes-changing figures are as sensitive to environment and
+engineering detail as to backbone choice.
+\end{abstract}
+
+\section{Introduction}
+
+Gu et al. propose a Clothes-based Adversarial Loss (CAL) that treats all
+clothes classes belonging to one identity as mutually positive targets for
+an auxiliary clothes classifier, then penalizes the backbone's ability to
+satisfy that classifier -- forcing the backbone to keep features that
+distinguish identities while discarding features that merely distinguish
+outfits. Using a plain ResNet-50 backbone and RGB images alone, that method
+reported state-of-the-art clothes-changing accuracy on PRCC and LTCC without
+any additional modality (silhouettes, pose, or 3D shape).
+
+This report asks a single follow-up question rather than proposing a new
+loss: if part of the backbone's capacity is replaced with a transformer
+branch, does the outcome change under an otherwise unmodified CAL recipe?
+We attach a Vision Transformer encoder alongside the convolutional trunk,
+concatenate the two descriptors into one feature vector, and train the
+resulting backbone with the same objective and the same training schedule
+reported in the original paper. We then compare one full training run
+directly against the numbers that paper reports for PRCC. Because a
+comparison against literature numbers alone cannot separate a genuine
+backbone effect from differences in environment, we additionally reproduce
+the plain ResNet-50 CAL baseline ourselves, directly from the original
+authors' public codebase, as an independent data point -- though, as we
+discuss later, this reproduction was not run under the same code, hardware,
+and session as our own transformer-augmented backbone, so it narrows rather
+than closes that gap. Separately, we examine the training log of our run for
+what happens at the exact point where the adversarial term is switched on,
+a transition the original paper does not itself analyze at the level of
+individual epochs.
+
+The backbone modification itself only changes the encoder; it leaves the
+CAL objective and training schedule -- which Gu et al. validated on both
+PRCC and LTCC -- untouched, so nothing about it is specific to PRCC. Our
+own empirical comparison, however, is limited to PRCC: we did not train or
+evaluate the transformer-augmented backbone on LTCC or any other
+clothes-changing benchmark, so we make no claim about its behavior there.
+
+\section{Related Work}
+\label{sec:related}
+
+Work on clothes-changing re-identification splits roughly into two
+families. One family injects an explicit body-shape or gait prior so the
+model has a clothing-invariant signal to fall back on: Chen et al.
+\cite{chen2021shape} extract a texture-insensitive 3D body-shape feature
+directly from 2D images, and Hong et al. \cite{hong2021fsam} train a
+shape stream alongside the appearance stream and transfer shape knowledge
+into it through mutual learning. CAL \cite{gu2022cal}, the method this
+report builds on, belongs to the other family: it stays entirely within
+the RGB appearance features and pushes them toward clothes-invariance with
+an adversarial term, adding no auxiliary shape or gait signal at all. Our
+follow-up question is about the encoder underneath that RGB-only
+objective, not about which family it belongs to, so this report leaves the
+shape/gait family unexplored and keeps the CAL objective fixed.
+
+Separately, the choice to attach a transformer branch draws on evidence
+from outside the clothes-changing setting: He et al. \cite{he2021transreid}
+show that a purely transformer-based encoder, given side-information
+embeddings for camera and viewpoint cues, can match or exceed CNN
+baselines on standard (clothing-fixed) re-identification benchmarks. That
+result does not itself involve clothing change or a CAL-style adversarial
+objective, and we are not aware of prior work that combines a transformer
+branch with CAL specifically -- which is the narrow gap this report's
+single training run sits in.
+
+\section{Background: Clothes-based Adversarial Loss}
+\label{sec:cal}
+
+CAL trains an auxiliary clothes classifier alongside the backbone and uses
+it as an adversary, in two steps each iteration. First, the clothes
+classifier alone is updated to recognize clothes from a stop-gradient copy
+of the backbone feature -- an ordinary classification update that shapes
+only the classifier, never the backbone. Second, with the classifier's
+weights held fixed, the same classifier is queried again on the feature
+without stopping the gradient this time, and the resulting adversarial term
+is added to the identification loss to update the backbone. Because every
+clothes class belonging to the anchor's own identity (not just its own
+exact outfit) is treated as a positive target in this second pass, the
+backbone is pushed to keep whatever lets it tell identities apart while
+discarding whatever lets the classifier tell outfits apart -- clothing
+change within one identity is not penalized, only clothing-based
+short-cuts for identity itself are. The detach/no-detach split across the
+two passes is what lets this adversarial signal reach the backbone through
+the clothes classifier's own weights, without a separate
+gradient-reversal layer; Fig.~\ref{fig:pipeline} shows both passes as the
+two clothes-classifier branches. We refer readers who want the full
+loss formulation to Gu et al.'s own Eq.~(1)--(3).
+
+\section{Method}
+\label{sec:method}
+
+\subsection{Backbone}
+
+Our backbone consists of two parallel encoders applied to the same
+$384\times192$ person crop. The first is a convolutional encoder: a
+ResNet-50 trunk with the last spatial downsampling removed, followed by
+concatenated global max- and average-pooling, giving a 4096-dimensional
+descriptor. The second is a transformer encoder: a Vision Transformer
+(patch size 16, base width), pretrained on ImageNet-21k and fine-tuned on
+ImageNet-1k, whose class token gives a 768-dimensional descriptor; its
+position embeddings are resampled at load time to match the rectangular
+input aspect ratio. The two descriptors are concatenated into a single
+4864-dimensional vector and passed through one batch-normalization layer to
+form the final embedding $f$. This is the only vector consumed by every
+loss in Section~\ref{sec:cal} and, unchanged, the vector used for
+cosine-similarity retrieval at test time. Fig.~\ref{fig:pipeline} shows the
+resulting pipeline, drawn left to right in the order computation actually
+flows.
+
+\begin{figure}[htbp]
+\centering
+\resizebox{\linewidth}{!}{%
+\begin{tikzpicture}[
+  node distance=8mm and 10mm,
+  box/.style={draw, rounded corners, align=center, font=\scriptsize, minimum height=9mm, text width=21mm},
+  >=Stealth,
+  train/.style={->, dashed}
+]
+\node[box] (img) {person crop};
+\node[box, above right=4mm and 14mm of img] (cnn) {CNN encoder};
+\node[box, below right=4mm and 14mm of img] (vit) {transformer encoder};
+\node[box, right=22mm of img] (merge) {concatenate\\+ normalize};
+\node[box, right=14mm of merge] (feat) {feature $f$};
+
+\node[box, above right=22mm and 14mm of feat] (idc) {identity\\classifier};
+\node[box, below=18mm of idc] (ret) {cosine-sim.\\retrieval (test)};
+\node[box, below=18mm of ret] (clcd) {clothes classifier\\(stop-gradient)};
+\node[box, below=18mm of clcd] (clcn) {clothes classifier\\(gradient flows)};
+
+\node[box, right=14mm of idc] (lid) {identification\\loss};
+\node[box, right=14mm of clcd] (lc) {clothes\\loss};
+\node[box, right=14mm of clcn] (ladv) {adversarial\\loss (CAL)};
+
+\draw[->] (img) -- (cnn);
+\draw[->] (img) -- (vit);
+\draw[->] (cnn) -- (merge);
+\draw[->] (vit) -- (merge);
+\draw[->] (merge) -- (feat);
+\draw[->] (feat) -- (ret);
+\draw[train] (feat) -- (idc);
+\draw[train] (feat) -- (clcd);
+\draw[train] (feat) -- (clcn);
+\draw[train] (idc) -- (lid);
+\draw[train] (clcd) -- (lc);
+\draw[train] (clcn) -- (ladv);
+\end{tikzpicture}%
+}
+\caption{The backbone pipeline, drawn left to right. Solid arrows are the
+path used at both train and test time; dashed arrows are train-only
+branches that disappear at inference, when only $f$ and cosine-similarity
+retrieval remain. The clothes classifier is the same module called twice
+per iteration on shared weights, shown as its two branches: once on a
+stop-gradient copy of $f$ to update itself (top), once on $f$ without
+stopping the gradient to produce the adversarial signal that reaches the
+backbone (bottom) -- see Section~\ref{sec:cal}.}
+\label{fig:pipeline}
+\end{figure}
+\FloatBarrier
+
+\subsection{Training procedure}
+
+Each iteration follows the two-step optimization of Section~\ref{sec:cal}.
+The clothes classifier is first updated alone, from a stop-gradient copy of
+the feature, so that this update only shapes the classifier and never the
+backbone. The same classifier is then queried a second time, without
+stopping the gradient, and the resulting adversarial loss is combined with
+the identification loss to update the backbone; this is what lets the
+adversarial signal reach the backbone through the clothes classifier's own
+weights, without a separate gradient-reversal mechanism. Following the
+original recipe, the adversarial loss is only introduced after a warm-up
+period in which the backbone is trained with the identification loss alone,
+once its identity-discrimination accuracy has already stabilized.
+
+\section{Experimental Setup}
+\label{sec:setup}
+
+We evaluate on PRCC, a clothes-changing person re-identification benchmark
+in which each test identity is queried both against gallery images of the
+same outfit (the same-clothes, or SC, setting) and against gallery images of
+a different outfit (the clothes-changing, or CC, setting); top-1 accuracy
+and mean average precision (mAP) are reported for both settings, following
+the evaluation protocol used in the original CAL paper.
+
+Training followed the recipe reported for PRCC and LTCC in the original
+paper: Adam, batch size 64 (8 identities by 8 images per identity), initial
+learning rate $3.5\times10^{-4}$ decayed by a factor of 10 after every 20
+epochs, 60 epochs total, with the adversarial loss introduced only after
+epoch 25. The temperature $\tau$ was set to $1/16$ and $\epsilon$ to $0.1$,
+matching the values the original paper selected by grid search on LTCC and
+then reused without further tuning. We reused these values unchanged rather
+than re-tuning them for the transformer-augmented backbone. The original
+recipe for PRCC and LTCC does not add a pairwise (triplet) term to the
+objective, and we likewise left it out.
+
+This is a single training run on one seed; no repeated-seed statistics were
+collected.
+
+In addition to our own transformer-augmented run, we separately reproduced
+the plain ResNet-50 CAL baseline directly from Gu et al.'s public codebase,
+at its first commit, rather than relying solely on their published numbers.
+Running that code under current tooling required two small patches: moving a
+clothes-label lookup tensor onto the correct device before indexing it, and
+casting a feature tensor back to full precision before it reached the
+clothes classifier under mixed-precision training. This reproduced run is
+discussed in Section~\ref{sec:reproduction} and reported as a separate row
+in Table~\ref{tab:comparison}.
+
+\section{Results and Discussion}
+
+\subsection{Comparison with the original CAL result}
+\label{sec:comparison}
+
+Table~\ref{tab:comparison} compares our best checkpoint against the numbers
+Gu et al. report for PRCC. The identification-loss-only row and the
+literature CAL row are copied directly from their own ablation table; the
+reproduced CAL row is a from-scratch rerun of the same recipe by us
+(Section~\ref{sec:reproduction}); the last row is the best checkpoint from
+our training run of the transformer-augmented backbone described in
+Section~\ref{sec:method}, trained under the same loss and the same recipe.
+Fig.~\ref{fig:comparison-bars} plots the same numbers: same-clothes accuracy
+is already saturated for three of the four rows, so the backbone comparison
+that matters is on the clothes-changing bars, where the transformer-augmented
+result lands within a point of the literature ResNet-50 number but the
+reproduced ResNet-50 number lands well below both.
+
+\begin{table}[htbp]
+\centering
+\caption{Comparison on PRCC (top-1 / mAP, \%). Best value per column in
+bold. The Type column states plainly which rows are baseline numbers taken
+from the literature, which baseline row we reproduced ourselves, and which
+row is our own proposed backbone -- see markers and
+Section~\ref{sec:comparison}/\ref{sec:reproduction} for what each entails.}
+\label{tab:comparison}
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{@{}l l l c c c c@{}}
+\toprule
+Method & Backbone & Type & SC top-1 & SC mAP & CC top-1 & CC mAP \\
+\midrule
+Identification loss only & ResNet-50 & baseline (lit.)$^{\dagger}$ & 99.8 & 97.9 & 45.6 & 43.3 \\
+Clothes-based adversarial loss & ResNet-50 & baseline (lit.)$^{\dagger}$ & \textbf{100.0} & \textbf{99.8} & \textbf{55.2} & \textbf{55.8} \\
+Clothes-based adversarial loss & ResNet-50 & baseline (repro.)$^{\ddagger}$ & 99.9 & 98.5 & 46.4 & 46.6 \\
+Clothes-based adversarial loss & CNN + transformer & ours$^{\S}$ & \textbf{100.0} & 99.5 & 55.1 & 55.1 \\
+\bottomrule
+\end{tabular}%
+}
+\vspace{3pt}
+
+\raggedright\footnotesize
+$^{\dagger}$\emph{baseline (lit.)}: Gu et al.'s own published numbers, not run by
+us.\quad
+$^{\ddagger}$\emph{baseline (repro.)}: independently reproduced by us on the
+original public codebase (first commit), patched to run under current
+tooling; on different hardware and in a different session than
+$^{\S}$.\quad
+$^{\S}$\emph{ours}: our transformer-augmented backbone, one training run,
+this report's own log.
+\end{table}
+\FloatBarrier
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.95\linewidth]{fig0_backbone_comparison.png}
+\caption{Table~\ref{tab:comparison} plotted directly: same-clothes (SC) is
+already saturated for three of the four rows, so the backbone comparison
+that matters is clothes-changing (CC). There, the transformer-augmented
+backbone (green) lands within 0.1--0.7 points of the literature ResNet-50
+CAL result (orange), while our own from-scratch reproduction of that same
+ResNet-50 CAL recipe (red) lands roughly nine points below both --
+evidence that this gap has more to do with environment than with backbone
+choice (Section~\ref{sec:reproduction}).}
+\label{fig:comparison-bars}
+\end{figure}
+\FloatBarrier
+
+Same-clothes retrieval is essentially unchanged by the added transformer
+branch: both backbones reach 100.0 top-1, and mAP differs by only 0.3
+points. Clothes-changing retrieval, the setting the adversarial loss is
+specifically designed to help, is marginally lower for the
+transformer-augmented backbone: 0.1 point lower on top-1 and 0.7 point
+lower on mAP, despite this backbone carrying substantially more parameters
+than a plain ResNet-50. On the evidence available here, adding the
+transformer branch does not improve on the original result, though it does
+not clearly hurt it either -- every metric lands within one point of the
+literature ResNet-50 number. Because this is a single run without repeated
+seeds on either side, this small gap should be read as inconclusive rather
+than as a demonstrated regression; a fair test of whether the transformer
+branch helps would need several seeds on both backbones, which we have not
+run. The next subsection complicates this reading further: a from-scratch
+reproduction of the same ResNet-50 CAL recipe lands well outside that
+one-point band, which bears directly on how much confidence the near-tie
+above deserves.
+
+\subsection{An independent reproduction of the ResNet-50 baseline lands well
+below the published number}
+\label{sec:reproduction}
+
+The comparison above relies on literature numbers for the ResNet-50 CAL
+row. To get a second, independently-run data point rather than relying on a
+single copied table, we separately reproduced that same recipe ourselves,
+starting from the original authors' own public codebase at its first commit
+and evaluated on the identical PRCC protocol, rather than only citing the
+numbers in their tables. This reproduced run reaches 46.4 top-1 / 46.6 mAP
+on clothes-changing retrieval and 99.9 top-1 / 98.5 mAP on same-clothes
+retrieval after the full 60-epoch schedule (Table~\ref{tab:comparison},
+third row) -- essentially matching the published same-clothes numbers but
+landing 8.8 clothes-changing top-1 points and 9.2 mAP points below the 55.2
+/ 55.8 the original paper reports for the same recipe. We did not tune
+anything to close this gap; the run used the codebase's own default
+hyperparameters end to end, with only the two runtime patches noted in
+Section~\ref{sec:setup} needed to make the code execute at all.
+
+We read this as a genuine, unexplained reproducibility gap rather than as
+evidence about the transformer branch specifically: it is the one row in
+Table~\ref{tab:comparison} run under neither the literature's environment
+nor our transformer-augmented backbone's environment, and it moves in the
+same direction -- lower than the published ResNet-50 CAL number -- regardless
+of which backbone is being discussed. Its immediate consequence for the
+comparison above is that the ``within one point'' relationship between our
+transformer-augmented backbone (55.1 CC top-1) and the literature ResNet-50
+number (55.2) should be read cautiously: an unmodified rerun of that same
+ResNet-50 recipe, on hardware different from either of those two numbers,
+lands 8.8 points lower than both, which suggests these PRCC
+clothes-changing figures are considerably more sensitive to environment,
+seed, or engineering detail than a single-point difference would suggest on
+its own.
+
+\subsection{Training dynamics of the two-step schedule}
+\label{sec:dynamics}
+
+Fig.~\ref{fig:loss} plots the four training losses against epoch. The
+clothes-related losses stay essentially flat for the first 25 epochs, while
+the clothes classifier is not yet being updated, then fall by more than an
+order of magnitude within a single epoch once its update is switched on.
+Fig.~\ref{fig:retrieval} plots retrieval accuracy on the test set at the
+same epochs. Same-clothes accuracy is already above 99\% from the earliest
+evaluated checkpoint and does not move around the switch. Clothes-changing
+top-1, in contrast, moves from 46.6\% at the last pre-adversarial checkpoint
+to 54.9\% five epochs later, and peaks at 55.1\% -- the number reported in
+Table~\ref{tab:comparison} -- shortly after. Identity-classification
+accuracy on the training set was already above 98\% well before the switch,
+so this jump in clothes-changing retrieval cannot be attributed to the
+identification objective still generally converging; it coincides with, and
+only with, the epoch at which the adversarial term begins contributing
+gradient at all. Clothes-changing accuracy then recedes gradually over the
+remaining epochs even as every training loss keeps falling, so the best
+checkpoint in Table~\ref{tab:comparison} precedes the final epoch by a wide
+margin.
+
+\begin{figure}[htbp]
+\centering
+\begin{subfigure}[t]{0.48\linewidth}
+\centering
+\includegraphics[width=\linewidth]{fig1_loss_curves.png}
+\caption{Training loss dynamics. The clothes-related losses are functions of
+a clothes classifier that is not yet updated in the first 25 epochs.}
+\label{fig:loss}
+\end{subfigure}
+\hfill
+\begin{subfigure}[t]{0.48\linewidth}
+\centering
+\includegraphics[width=\linewidth]{fig2_retrieval_curves.png}
+\caption{Test-set retrieval over training. Same-clothes accuracy (blue) is
+saturated from the start; clothes-changing accuracy (orange) moves sharply
+across the same epoch window where the adversarial loss switches on.}
+\label{fig:retrieval}
+\end{subfigure}
+\caption{Training dynamics of one full run of the transformer-augmented
+backbone on PRCC. This is a within-run, epoch-level view of that single
+run, offered as evidence for the switch-on effect described in
+Section~\ref{sec:dynamics} -- it is not a second, epoch-wise comparison
+against the convolutional backbone, which is reported only as final-epoch
+numbers in Table~\ref{tab:comparison}.}
+\label{fig:headline}
+\end{figure}
+\FloatBarrier
+
+\subsection{Caveats}
+
+Several caveats bound our claims. First, every number attributed to our own
+runs comes from a single training run on a single seed each, so the exact
+size of the epoch-26 jump described above and the reproducibility gap
+described in Section~\ref{sec:reproduction} should both be read as one
+observed instance rather than a guaranteed effect; evaluation was only
+performed every five epochs, so the true peak could fall on an unmeasured
+epoch. Second, the identification-loss-only and literature-CAL rows of
+Table~\ref{tab:comparison} are copied from Gu et al.'s own published tables
+and were never run by us at all. Third, the reproduced ResNet-50 row added
+in Section~\ref{sec:reproduction} narrows that gap but does not close it: it
+was run on Gu et al.'s original public codebase at its first commit rather
+than the modified codebase used for the transformer-augmented row, on our
+own hardware in a session separate from the one that produced the
+transformer-augmented run, with its own unrecorded seed, and only after
+patching a device-placement bug and a mixed-precision dtype bug that
+otherwise block that original code from running under current tooling. So
+this row is an independent reproduction rather than a literature citation,
+which is a real improvement in rigor, but it is not a matched, same-code,
+same-machine, same-seed head-to-head against the transformer-augmented
+backbone, and the comparison in Section~\ref{sec:comparison} should be read
+with that residual gap in mind. Finally, the pairwise loss term was configured
+with zero weight throughout, matching the original PRCC/LTCC recipe, so any
+apparent change in that term's logged value over training reflects the
+representation improving under the other two losses, not an effect of the
+pairwise term itself.
+
+\section{Conclusion}
+
+Adding a transformer branch alongside the convolutional backbone of a
+clothes-based adversarial loss model does not improve clothes-changing
+retrieval on PRCC in this single run: same-clothes accuracy is essentially
+unchanged, and clothes-changing accuracy lands within a point of the
+literature ResNet-50 result on both top-1 and mAP, using substantially more
+parameters to get there. A separate, from-scratch reproduction of that same
+ResNet-50 CAL baseline, run by us on the original authors' own codebase,
+lands well below both of those numbers (46.4 clothes-changing top-1 against
+55.1--55.2), which tempers how much weight the near-tie above should carry
+and suggests these PRCC clothes-changing figures may depend as much on
+environment and implementation detail as on backbone choice; a rerun of the
+ResNet-50 baseline inside this same codebase and environment, which we have
+not yet performed, would be needed to state the backbone comparison itself
+with confidence. Separately, the training log of the transformer-augmented
+run shows that clothes-changing accuracy moves specifically in the epoch
+window where the adversarial loss is switched on, while same-clothes
+accuracy, already saturated earlier, does not -- consistent with the
+adversarial loss being the specific mechanism responsible for
+clothes-invariance in this method, rather than general training
+convergence. All three observations come from single runs and are reported
+as such; a repeated-seed comparison across all three backbone/environment
+combinations would be needed to state any of them with more confidence.
+
+\begin{thebibliography}{5}
+\bibitem{gu2022cal}
+X.~Gu, H.~Chang, B.~Ma, S.~Bai, S.~Shan, and X.~Chen, ``Clothes-Changing
+Person Re-identification with RGB Modality Only,'' in \emph{Proceedings of
+the IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR)},
+2022.
+\bibitem{yang2021prcc}
+Q.~Yang, A.~Wu, and W.-S.~Zheng, ``Person Re-identification by Contour
+Sketch under Moderate Clothing Change,'' \emph{IEEE Transactions on Pattern
+Analysis and Machine Intelligence}, vol.~43, no.~6, pp.~2029--2046, 2021.
+\bibitem{hong2021fsam}
+P.~Hong, T.~Wu, A.~Wu, X.~Han, and W.-S.~Zheng, ``Fine-Grained
+Shape-Appearance Mutual Learning for Cloth-Changing Person
+Re-Identification,'' in \emph{Proceedings of the IEEE/CVF Conference on
+Computer Vision and Pattern Recognition (CVPR)}, 2021, pp.~10513--10522.
+\bibitem{chen2021shape}
+J.~Chen, X.~Jiang, F.~Wang, J.~Zhang, F.~Zheng, X.~Sun, and W.-S.~Zheng,
+``Learning 3D Shape Feature for Texture-Insensitive Person
+Re-Identification,'' in \emph{Proceedings of the IEEE/CVF Conference on
+Computer Vision and Pattern Recognition (CVPR)}, 2021.
+\bibitem{he2021transreid}
+S.~He, H.~Luo, P.~Wang, F.~Wang, H.~Li, and W.~Jiang, ``TransReID:
+Transformer-based Object Re-Identification,'' in \emph{Proceedings of the
+IEEE/CVF International Conference on Computer Vision (ICCV)}, 2021.
+\end{thebibliography}
+
+\end{document}
